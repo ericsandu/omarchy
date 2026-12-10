@@ -1,0 +1,95 @@
+#!/bin/bash
+# Theme-set hook: give apps Omarchy does not theme itself the current theme's colors
+# (the old HyDE wallbash targets). Omarchy renders the files from
+# ~/.config/omarchy/themed/*.tpl into the current theme dir; this copies them into place.
+# Works for every theme with a colors.toml, including the ones Aether generates.
+
+theme=$HOME/.local/state/omarchy/current/theme
+
+# Replace the marked block in $1 with the file $3; the block goes at the top ($4=top) or bottom.
+# The file is rewritten in place (same inode) so apps watching it see the change.
+put_block() {
+  local file=$1 begin=$2 src=$3 where=${4:-bottom}
+  local end=${begin/BEGIN/END} rest
+  [[ -f $file ]] || : >"$file"
+  rest=$(awk -v b="$begin" -v e="$end" '$0 == b { skip = 1; next } $0 == e { skip = 0; next } !skip' "$file")
+  if [[ $where == top ]]; then
+    printf '%s\n%s\n%s\n%s' "$begin" "$(<"$src")" "$end" "${rest:+$rest$'\n'}" >"$file"
+  else
+    printf '%s%s\n%s\n%s\n' "${rest:+$rest$'\n'}" "$begin" "$(<"$src")" "$end" >"$file"
+  fi
+}
+
+# fzf in fish: every running fish re-sources fzf.fish when this universal variable changes.
+if [[ -f $theme/fzf.fish ]] && command -v fish >/dev/null; then
+  fish -c 'set -U omarchy_theme_serial (date +%s%N)' 2>/dev/null
+fi
+
+# cava: colors block at the end of the user's config, then reload colors in running instances.
+if [[ -f $theme/cava-colors.ini ]] && command -v cava >/dev/null; then
+  mkdir -p "$HOME/.config/cava"
+  put_block "$HOME/.config/cava/config" '; BEGIN omarchy colors' "$theme/cava-colors.ini" bottom
+  pkill -USR2 -x cava 2>/dev/null
+fi
+
+# Vesktop: Discord recolor at the top of Quick CSS (@import must come first); Vesktop reloads it live.
+if [[ -f $theme/vesktop.css && -d $HOME/.config/vesktop/settings ]]; then
+  put_block "$HOME/.config/vesktop/settings/quickCss.css" '/* BEGIN omarchy colors */' "$theme/vesktop.css" top
+fi
+
+# Antigravity: custom theme file; pick "Omarchy" once in Antigravity's theme settings.
+if [[ -f $theme/antigravity.json ]] && command -v antigravity >/dev/null; then
+  mkdir -p "$HOME/.gemini/config/themes"
+  cat "$theme/antigravity.json" >"$HOME/.gemini/config/themes/omarchy.json"
+fi
+
+# Hermes desktop: Omarchy publishes ~/.hermes/skins/omarchy.yaml just before hooks run; append our
+# CSS as the skin's customCSS. The gateway watches the file and repaints the desktop live.
+skin=$HOME/.hermes/skins/omarchy.yaml
+if [[ -f $theme/hermes-desktop.css && -f $skin ]] && ! grep -q '^customCSS:' "$skin"; then
+  tmp=$(mktemp "$skin.XXXXXX")
+  { cat "$skin"; printf 'customCSS: |\n'; sed 's/^/  /' "$theme/hermes-desktop.css"; } >"$tmp" && mv -T "$tmp" "$skin"
+fi
+
+# Zen: default profile from installs.ini; userChrome.css block plus the pref that enables it.
+zen_profile=$(sed -n 's/^Default=//p' "$HOME/.zen/installs.ini" 2>/dev/null | head -1)
+zen_dir=$HOME/.zen/$zen_profile
+if [[ -n $zen_profile && -d $zen_dir ]]; then
+  if [[ -f $theme/zen-userChrome.css ]]; then
+    mkdir -p "$zen_dir/chrome"
+    put_block "$zen_dir/chrome/userChrome.css" '/* BEGIN omarchy colors */' "$theme/zen-userChrome.css" bottom
+    prefs=$(mktemp)
+    printf 'user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", true);\n' >"$prefs"
+    # Omarchy routes http/https through omarchy-browser.desktop (hyprland-mimeapps.list), which
+    # hands links to Zen; Zen reads that as "not default" and nags. Its own fix would break the router.
+    printf 'user_pref("browser.shell.checkDefaultBrowser", false);\n' >>"$prefs"
+    accent=$(omarchy-theme-color accent 2>/dev/null)
+    [[ $accent == \#* ]] && printf 'user_pref("zen.theme.accent-color", "%s");\n' "$accent" >>"$prefs"
+    put_block "$zen_dir/user.js" '// BEGIN omarchy colors' "$prefs" bottom
+    rm -f "$prefs"
+  fi
+
+  # Dark Reader: settings can't be written from outside, so build an import file from the
+  # current synced settings (site lists kept) with the theme colors swapped in.
+  if [[ -f $theme/darkreader-theme.json && -f $zen_dir/storage-sync-v2.sqlite ]] && command -v sqlite3 >/dev/null; then
+    snap=$(mktemp -d)
+    cp "$zen_dir/storage-sync-v2.sqlite" "$snap/db.sqlite"
+    [[ -f $zen_dir/storage-sync-v2.sqlite-wal ]] && cp "$zen_dir/storage-sync-v2.sqlite-wal" "$snap/db.sqlite-wal"
+    current=$(sqlite3 "$snap/db.sqlite" "select data from storage_sync_data where ext_id='addon@darkreader.org'" 2>/dev/null)
+    rm -rf "$snap"
+    if [[ -n $current ]]; then
+      out=$HOME/Downloads/Dark-Reader-Omarchy.json
+      mkdir -p "${out%/*}"
+      jq --slurpfile t "$theme/darkreader-theme.json" '.theme += $t[0]' <<<"$current" >"$out.tmp" &&
+        mv "$out.tmp" "$out"
+      # With Zen closed, write the synced settings directly: Dark Reader loads them at startup
+      # (syncSettings on), and the bumped change counter makes Firefox Sync upload, not overwrite.
+      if [[ -f $out ]] && ! pgrep -x zen-bin >/dev/null && [[ $(jq -r .syncSettings "$out") == true ]]; then
+        sqlite3 "$zen_dir/storage-sync-v2.sqlite" \
+          "update storage_sync_data set data = cast(readfile('$out') as text), sync_change_counter = sync_change_counter + 1 where ext_id = 'addon@darkreader.org';"
+      fi
+    fi
+  fi
+fi
+
+exit 0
